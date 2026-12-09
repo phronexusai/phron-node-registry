@@ -13,6 +13,9 @@
 #   PHRON_BIN_DIR     where to place the binary (default: ~/.local/bin)
 #   PHRON_DATA_DIR    Phron data dir (default: ~/.local/share/phron)
 #
+# Needs: bash, curl or wget, tar, sha256sum (or shasum), awk. jq is used when
+# present; python3 is not needed.
+#
 # Do not use sudo. This is a user install.
 
 set -euo pipefail
@@ -44,8 +47,8 @@ Options:
   --bin-dir <dir>   Install the binary here (default: ~/.local/bin)
   -h, --help        Show this help
 
-Phron currently ships Linux x86_64 builds. Other platforms get a short note
-instead of a broken download.
+Phron currently ships Linux x86_64 builds for glibc distributions. Other
+platforms (including Alpine / musl) get a short note instead of a broken download.
 EOF
 }
 
@@ -120,78 +123,125 @@ detect_arch() {
   esac
 }
 
-# Prints: url<TAB>sha256<TAB>version<TAB>filename
-# Exit 2 = no matching package.
-pick_package() {
-  local index="$1" os="$2" arch="$3" pin="$4"
-  if command -v python3 >/dev/null 2>&1; then
-    python3 - "$index" "$os" "$arch" "$pin" <<'PY' || return $?
-import json, sys
-path, os_name, arch, pin = sys.argv[1:5]
-with open(path, encoding="utf-8") as f:
-    data = json.load(f)
-pkgs = [
-    p for p in data.get("packages", [])
-    if p.get("name") == "phron" and p.get("os") == os_name and p.get("arch") == arch
-]
-if pin:
-    pkgs = [p for p in pkgs if str(p.get("version", "")) == pin]
-if not pkgs:
-    sys.exit(2)
-# Numeric semver key — string sort wrongly prefers 0.2.9 over 0.2.17.
-def ver_key(v):
-    parts = []
-    for p in str(v).split("."):
-        try:
-            parts.append(int(p))
-        except ValueError:
-            parts.append(0)
-    return tuple(parts)
-pkg = sorted(pkgs, key=lambda p: ver_key(p.get("version", "")), reverse=True)[0]
-for key in ("url", "sha256", "version", "filename"):
-    if not pkg.get(key):
-        sys.exit(3)
-print("\t".join([pkg["url"], pkg["sha256"], str(pkg["version"]), pkg["filename"]]))
-PY
-    return 0
-  fi
+# Reading versions.json needs no python3: jq when present, otherwise awk (every
+# Linux has one: gawk, mawk or busybox). Both pick the newest version listed for
+# this os/arch by numeric comparison (0.2.99 > 0.2.9 > 0.1.0), whatever the order
+# of the entries. The old grep fallback took the first URL and installed 0.1.0.
 
-  # Minimal fallback when python3 is missing (index format is stable).
-  local filename="phron-${os}-${arch}.tar.gz"
-  if ! grep -Fq "\"filename\": \"${filename}\"" "$index"; then
-    return 2
+# Prints one line per phron package: os<TAB>arch<TAB>version<TAB>url<TAB>sha256<TAB>filename
+index_rows() {
+  local index="$1"
+  if [[ -z "${PHRON_INDEX_PARSER:-}" || "${PHRON_INDEX_PARSER:-}" == jq ]] \
+    && command -v jq >/dev/null 2>&1; then
+    jq -r '.packages[]? | select(.name == "phron")
+      | [(.os // ""), (.arch // ""), ((.version // "") | tostring),
+         (.url // ""), (.sha256 // ""), (.filename // "")] | @tsv' "$index"
+    return
   fi
-  local url sha version
-  url="$(grep -oE "https://[^\" ]+/${filename}" "$index" | head -1 || true)"
-  sha="$(grep -A8 -F "\"filename\": \"${filename}\"" "$index" | grep -oE '"sha256":[[:space:]]*"[0-9a-f]{64}"' | head -1 | grep -oE '[0-9a-f]{64}' || true)"
-  version="$(grep -B12 -F "\"filename\": \"${filename}\"" "$index" | grep -oE '"version":[[:space:]]*"[^"]+"' | tail -1 | sed 's/.*"\([^"]*\)"/\1/' || true)"
-  if [[ -n "$pin" && "$version" != "$pin" ]]; then
-    return 2
+  # Flat objects inside "packages": split the whole file on braces, then read the
+  # string (or bare number) value of each key we need.
+  awk '
+    { doc = doc $0 " " }
+    function val(obj, key,    re, s) {
+      re = "\"" key "\"[ \t]*:[ \t]*\"[^\"]*\""
+      if (match(obj, re)) {
+        s = substr(obj, RSTART, RLENGTH)
+        sub(/^"[^"]*"[ \t]*:[ \t]*"/, "", s); sub(/"$/, "", s)
+        return s
+      }
+      re = "\"" key "\"[ \t]*:[ \t]*[0-9][0-9.]*"
+      if (match(obj, re)) {
+        s = substr(obj, RSTART, RLENGTH)
+        sub(/^"[^"]*"[ \t]*:[ \t]*/, "", s)
+        return s
+      }
+      return ""
+    }
+    END {
+      p = index(doc, "\"packages\"")
+      if (p == 0) exit 0
+      rest = substr(doc, p)
+      while ((o = index(rest, "{")) > 0) {
+        rest = substr(rest, o + 1)
+        c = index(rest, "}")
+        if (c == 0) break
+        obj = substr(rest, 1, c - 1)
+        rest = substr(rest, c + 1)
+        if (val(obj, "name") != "phron") continue
+        printf "%s\t%s\t%s\t%s\t%s\t%s\n", val(obj, "os"), val(obj, "arch"),
+          val(obj, "version"), val(obj, "url"), val(obj, "sha256"), val(obj, "filename")
+      }
+    }
+  ' "$index"
+}
+
+index_parser_name() {
+  if [[ -z "${PHRON_INDEX_PARSER:-}" || "${PHRON_INDEX_PARSER:-}" == jq ]] \
+    && command -v jq >/dev/null 2>&1; then
+    echo jq
+  else
+    echo awk
   fi
-  [[ -n "$url" && -n "$sha" && -n "$version" ]] || return 3
-  printf '%s\t%s\t%s\t%s\n' "$url" "$sha" "$version" "$filename"
+}
+
+# Prints: url<TAB>sha256<TAB>version<TAB>filename<TAB>count  (count = builds listed
+# for this platform). Exit 2 = no matching package, 3 = matching entry is malformed.
+pick_package() {
+  local index="$1" os="$2" arch="$3" pin="$4" rows
+  rows="$(index_rows "$index")" || return 3
+  printf '%s\n' "$rows" | awk -F '\t' -v os="$os" -v arch="$arch" -v pin="$pin" '
+    # -1 / 0 / 1 comparing dotted versions numerically ("0.2.99" vs "0.2.9").
+    function vercmp(a, b,    na, nb, x, y, i, n) {
+      na = split(a, x, "."); nb = split(b, y, ".")
+      n = (na > nb) ? na : nb
+      for (i = 1; i <= n; i++) {
+        xa = (i <= na) ? x[i] + 0 : 0
+        yb = (i <= nb) ? y[i] + 0 : 0
+        if (xa < yb) return -1
+        if (xa > yb) return 1
+      }
+      return 0
+    }
+    $1 == os && $2 == arch {
+      if (pin != "" && $3 != pin) next
+      count++
+      if (best == "" || vercmp($3, bestv) > 0) { best = $0; bestv = $3 }
+    }
+    END {
+      if (best == "") exit 2
+      split(best, f, "\t")
+      if (f[4] !~ /^https:\/\// || f[5] !~ /^[0-9a-f]+$/ || length(f[5]) != 64 || f[6] == "") exit 3
+      printf "%s\t%s\t%s\t%s\t%d\n", f[4], f[5], f[3], f[6], count
+    }
+  '
 }
 
 list_supported() {
-  local index="$1"
-  if command -v python3 >/dev/null 2>&1; then
-    python3 - "$index" <<'PY'
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    data = json.load(f)
-rows = []
-for p in data.get("packages", []):
-    if p.get("name") != "phron":
-        continue
-    rows.append("  • %s/%s  —  Phron %s" % (p.get("os","?"), p.get("arch","?"), p.get("version","?")))
-if not rows:
-    print("  (none listed in the index)")
-else:
-    print("\n".join(rows))
-PY
+  local index="$1" rows
+  rows="$(index_rows "$index" 2>/dev/null || true)"
+  if [[ -z "$rows" ]]; then
+    printf '  (none listed in the index)\n'
     return
   fi
-  grep -oE 'phron-[a-z0-9]+-[a-z0-9_]+\.tar\.gz' "$index" | sort -u | sed 's/^/  • /' || true
+  # Newest version per platform, numerically compared like pick_package.
+  printf '%s\n' "$rows" | awk -F '\t' '
+    function vercmp(a, b,    na, nb, x, y, i, n, xa, yb) {
+      na = split(a, x, "."); nb = split(b, y, ".")
+      n = (na > nb) ? na : nb
+      for (i = 1; i <= n; i++) {
+        xa = (i <= na) ? x[i] + 0 : 0
+        yb = (i <= nb) ? y[i] + 0 : 0
+        if (xa != yb) return (xa < yb) ? -1 : 1
+      }
+      return 0
+    }
+    $1 != "" {
+      k = $1 "/" $2
+      if (!(k in best)) order[++n] = k
+      if (!(k in best) || vercmp($3, best[k]) > 0) best[k] = $3
+    }
+    END { for (i = 1; i <= n; i++) printf "  - %s  Phron %s (newest)\n", order[i], best[order[i]] }
+  '
 }
 
 platform_hint() {
@@ -216,6 +266,12 @@ platform_hint() {
 unsupported() {
   local os="$1" arch="$2" index="$3" pin="$4"
   printf '\n'
+  if [[ -n "$pin" ]] && [[ -n "$(pick_package "$index" "$os" "$arch" "" 2>/dev/null || true)" ]]; then
+    # The platform is supported; only the pinned version is not published.
+    printf 'Phron %s is not published for %s/%s.\n' "$pin" "$os" "$arch"
+    printf 'Run without --version to get the newest build, or pick one listed at %s\n\n' "$RELEASES_PAGE"
+    exit 1
+  fi
   printf 'Phron does not yet have a build for %s/%s.\n' "$os" "$arch"
   printf '\n'
   platform_hint "$os"
@@ -243,6 +299,27 @@ OS="${PHRON_OS:-$(detect_os)}"
 ARCH="${PHRON_ARCH:-$(detect_arch)}"
 log "detected ${OS}/${ARCH}"
 
+# Phron's Linux builds link against glibc. On musl (Alpine) they cannot start.
+is_musl() {
+  [[ "$OS" == linux ]] || return 1
+  local ldd_out=""
+  if command -v ldd >/dev/null 2>&1; then
+    ldd_out="$(ldd --version 2>&1 || true)"
+  fi
+  if grep -qi musl <<<"$ldd_out"; then
+    return 0
+  fi
+  ls /lib/ld-musl-* >/dev/null 2>&1
+}
+if [[ -z "${PHRON_SKIP_LIBC_CHECK:-}" ]] && is_musl; then
+  printf '\n'
+  printf 'Phron does not support musl-based Linux (Alpine) yet: its builds need glibc.\n'
+  printf 'Use a glibc distribution such as Ubuntu 24.04+ or Debian 13+, or run Phron\n'
+  printf 'in a glibc container (for example ubuntu:24.04).\n'
+  printf 'Questions: %s\n\n' "$ISSUES_PAGE"
+  exit 1
+fi
+
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/phron-install.XXXXXX")"
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
@@ -256,14 +333,20 @@ PICK="$(pick_package "$INDEX" "$OS" "$ARCH" "$PINNED_VERSION")" || PICK_RC=$?
 if [[ "$PICK_RC" -eq 2 || -z "${PICK:-}" ]]; then
   unsupported "$OS" "$ARCH" "$INDEX" "$PINNED_VERSION"
 fi
-[[ "$PICK_RC" -eq 0 ]] || die "could not read the package index (need python3, or a well-formed versions.json)"
+[[ "$PICK_RC" -eq 0 ]] || die "could not read the package index (the entry for ${OS}/${ARCH} in versions.json is malformed)"
 
 URL="$(printf '%s' "$PICK" | cut -f1)"
 EXPECT_SHA="$(printf '%s' "$PICK" | cut -f2)"
 VERSION="$(printf '%s' "$PICK" | cut -f3)"
 FILENAME="$(printf '%s' "$PICK" | cut -f4)"
+LISTED="$(printf '%s' "$PICK" | cut -f5)"
 
-log "Phron ${VERSION}  (${FILENAME})"
+if [[ -n "$PINNED_VERSION" ]]; then
+  log "selected Phron ${VERSION} (pinned)  ${FILENAME}"
+else
+  log "selected Phron ${VERSION}, the newest of ${LISTED} ${OS}/${ARCH} build(s) in the index  ${FILENAME}"
+fi
+log "index read with $(index_parser_name)"
 
 ARCHIVE="$TMP/$FILENAME"
 log "downloading"
@@ -274,11 +357,27 @@ GOT_SHA="$(sha256_file "$ARCHIVE")"
   expected: ${EXPECT_SHA}
   got:      ${GOT_SHA}
   the download may be corrupt — please try again"
+log "sha256 verified (${GOT_SHA})"
 
 EXTRACT="$TMP/extract"
 mkdir -p "$EXTRACT"
 tar -xzf "$ARCHIVE" -C "$EXTRACT"
 [[ -f "$EXTRACT/phron" ]] || die "archive did not contain a phron binary"
+
+VERSION_MARKER="${WORK_DIR}/.installed-version"
+PREV_VERSION=""
+if [[ -f "$VERSION_MARKER" ]]; then
+  PREV_VERSION="$(head -n1 "$VERSION_MARKER" 2>/dev/null | tr -cd '0-9A-Za-z.+-' || true)"
+elif [[ -x "$BIN_DIR/phron" ]]; then
+  PREV_VERSION="$("$BIN_DIR/phron" --version 2>/dev/null | awk '{print $2}' | sed -E 's/^([0-9]+[.][0-9]+[.][0-9]+).*/\1/' || true)"
+fi
+if [[ -n "$PREV_VERSION" && "$PREV_VERSION" == "$VERSION" ]]; then
+  log "reinstalling Phron ${VERSION}"
+elif [[ -n "$PREV_VERSION" ]]; then
+  log "replacing Phron ${PREV_VERSION} with ${VERSION}"
+elif [[ -x "$BIN_DIR/phron" ]]; then
+  log "replacing an earlier Phron install with ${VERSION}"
+fi
 
 mkdir -p "$BIN_DIR" "$WORK_DIR" \
   "$DATA_DIR/engines" "$DATA_DIR/models" "$DATA_DIR/downloads" "$DATA_DIR/updates"
@@ -315,8 +414,96 @@ else
   esac
 fi
 
+# The engine (lemond) is a dynamically linked binary. On minimal or CPU-only
+# systems it can miss libraries (libdrm_amdgpu.so.1 on a stock Ubuntu image) or
+# need a newer glibc than the distribution ships, and then it exits with 127 at
+# run time. Check now and say exactly what to install.
+apt_pkg_for_lib() {
+  case "$1" in
+    libdrm_amdgpu.so.1) echo libdrm-amdgpu1 ;;
+    libdrm.so.2) echo libdrm2 ;;
+    libssl.so.3|libcrypto.so.3)
+      # Ubuntu 24.04+ and Debian 13 renamed the package for the 64-bit time_t move.
+      if apt-cache show libssl3t64 >/dev/null 2>&1; then echo libssl3t64; else echo libssl3; fi ;;
+    libz.so.1) echo zlib1g ;;
+    libzstd.so.1) echo libzstd1 ;;
+    libstdc++.so.6) echo libstdc++6 ;;
+    libgcc_s.so.1) echo libgcc-s1 ;;
+    libgomp.so.1) echo libgomp1 ;;
+    *) echo "" ;;
+  esac
+}
+dnf_pkg_for_lib() {
+  case "$1" in
+    libdrm_amdgpu.so.1|libdrm.so.2) echo libdrm ;;
+    libssl.so.3|libcrypto.so.3) echo openssl-libs ;;
+    libz.so.1) echo zlib ;;
+    libzstd.so.1) echo libzstd ;;
+    libstdc++.so.6) echo libstdc++ ;;
+    libgcc_s.so.1) echo libgcc ;;
+    libgomp.so.1) echo libgomp ;;
+    *) echo "" ;;
+  esac
+}
+
+ENGINE_OK=1
+check_engine_deps() {
+  local bin="$1" out missing glibc_need have_glibc lib pkg pkgs="" unknown=""
+  [[ -x "$bin" ]] || return 0
+  if ! command -v ldd >/dev/null 2>&1; then
+    log "ldd not found; skipping the engine library check"
+    return 0
+  fi
+  out="$(ldd "$bin" 2>&1 || true)"
+  missing="$(printf '%s\n' "$out" | awk '/=> not found/ {print $1}' | sort -u)"
+  glibc_need="$(printf '%s\n' "$out" | grep -o "GLIBC_[0-9.]*' not found" | sed "s/' not found//; s/GLIBC_//" | sort -t. -k1,1n -k2,2n | tail -1 || true)"
+  if [[ -z "$missing" && -z "$glibc_need" ]]; then
+    log "engine libraries: all present"
+    return 0
+  fi
+  ENGINE_OK=0
+  printf '\n'
+  printf 'warning: Phron is installed, but its engine (Lemonade) cannot start on this machine yet.\n'
+  printf '         Until it can, the node shows "engine unavailable" in Nexus and cannot serve models.\n'
+  if [[ -n "$glibc_need" ]]; then
+    have_glibc="$(ldd --version 2>&1 | head -n1 | grep -oE '[0-9]+\.[0-9]+$' || true)"
+    printf '\n  The engine needs glibc %s or newer; this system has glibc %s.\n' "$glibc_need" "${have_glibc:-unknown}"
+    printf '  Use Ubuntu 24.04+, Debian 13+ or another distribution with glibc >= %s.\n' "$glibc_need"
+  fi
+  if [[ -n "$missing" ]]; then
+    printf '\n  Missing libraries:\n'
+    printf '%s\n' "$missing" | sed 's/^/    /'
+    for lib in $missing; do
+      if command -v apt-get >/dev/null 2>&1; then
+        pkg="$(apt_pkg_for_lib "$lib")"
+      elif command -v dnf >/dev/null 2>&1; then
+        pkg="$(dnf_pkg_for_lib "$lib")"
+      else
+        pkg=""
+      fi
+      if [[ -n "$pkg" ]]; then
+        case " $pkgs " in *" $pkg "*) ;; *) pkgs="${pkgs:+$pkgs }$pkg" ;; esac
+      else
+        unknown="${unknown:+$unknown }$lib"
+      fi
+    done
+    if [[ -n "$pkgs" ]]; then
+      if command -v apt-get >/dev/null 2>&1; then
+        printf '\n  Install them with:\n    sudo apt-get update && sudo apt-get install -y %s\n' "$pkgs"
+      else
+        printf '\n  Install them with:\n    sudo dnf install -y %s\n' "$pkgs"
+      fi
+    fi
+    if [[ -n "$unknown" ]]; then
+      printf '\n  Install the packages that provide: %s\n' "$unknown"
+    fi
+  fi
+  printf '\n  Then restart Phron (phron restart, or stop and start `phron run`).\n\n'
+}
+check_engine_deps "${DATA_DIR}/lemonade/package/lemond"
+
 if ! HELP_OUT="$("$BIN_DIR/phron" --help 2>&1)"; then
-  if printf '%s' "$HELP_OUT" | grep -q 'GLIBC_'; then
+  if grep -q 'GLIBC_' <<<"$HELP_OUT"; then
     die "this Phron build cannot start on this machine (GNU C library is too old)"
   fi
   die "phron did not start:
@@ -330,8 +517,19 @@ if [[ -f "$EXTRACT/config.toml.example" ]]; then
     log "wrote ${WORK_DIR}/config.toml"
   else
     log "keeping existing ${WORK_DIR}/config.toml"
+    if [[ -n "$PREV_VERSION" && "$PREV_VERSION" != "$VERSION" ]]; then
+      printf '    It was written for Phron %s; this is Phron %s. Your settings are kept as they are.\n' "$PREV_VERSION" "$VERSION"
+    elif [[ -z "$PREV_VERSION" ]]; then
+      printf '    It comes from an earlier Phron install (version unknown). Your settings are kept as they are.\n'
+    fi
+    if [[ "$PREV_VERSION" != "$VERSION" ]]; then
+      printf '    New options and defaults for %s are in config.toml.example next to it. To compare:\n' "$VERSION"
+      printf '      diff %s %s\n' "${WORK_DIR}/config.toml" "${WORK_DIR}/config.toml.example"
+      printf '    To start fresh, remove config.toml and run this installer again.\n'
+    fi
   fi
 fi
+printf '%s\n' "$VERSION" > "$VERSION_MARKER" 2>/dev/null || true
 
 printf '\n'
 log "Phron ${VERSION} is installed"
@@ -358,12 +556,24 @@ case ":${PATH}:" in
 esac
 
 cat <<EOF
-Next, enroll this machine from the Nexus register page:
+Next, enroll this machine. Copy the command from the Nexus node page; it looks like:
 
-  phron enroll --url "<nexus-api>" --token "nxn_..."
+  phron enroll --url "<nexus-url>" --token "<enrolment code>"
 
 Or try it in the foreground first:
 
   phron run --config "${WORK_DIR}/config.toml"
 
 EOF
+if [[ ! -d /run/systemd/system ]]; then
+  cat <<EOF
+Note: systemd is not running here (a container, or WSL without systemd), so Phron
+cannot run as a background service. \`phron enroll\` registers the node; then keep
+\`phron run --config "${WORK_DIR}/config.toml"\` running in the foreground
+(tmux, your container's entrypoint, or another process supervisor).
+
+EOF
+fi
+if [[ "$ENGINE_OK" -ne 1 ]]; then
+  printf 'Reminder: fix the engine libraries listed above before loading models.\n\n'
+fi
