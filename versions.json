@@ -5,6 +5,33 @@
   "packages": [
     {
       "name": "phron",
+      "version": "0.2.99",
+      "os": "windows",
+      "arch": "x86_64",
+      "filename": "PhronSetup.exe",
+      "url": "https://github.com/phronexusai/phron-node-registry/releases/download/v0.2.99/PhronSetup.exe",
+      "sha256": "1938fcd865a6875f106c1b22035b07e58897ba7d350f963c659f71fd86ce66b5",
+      "size": 45645921,
+      "binaries": [
+        "PhronSetup.exe"
+      ]
+    },
+    {
+      "name": "phron",
+      "version": "0.2.99",
+      "os": "linux",
+      "arch": "x86_64",
+      "filename": "phron-linux-x86_64.tar.gz",
+      "url": "https://github.com/phronexusai/phron-node-registry/releases/download/v0.2.99/phron-linux-x86_64.tar.gz",
+      "sha256": "adc98a8c0cd5812a7c93e7b36379fc5d994d885e6a6ba7e56492b99fffd03cbd",
+      "size": 17244487,
+      "binaries": [
+        "phron",
+        "phron-updater"
+      ]
+    },
+    {
+      "name": "phron",
       "version": "0.2.95",
       "os": "windows",
       "arch": "x86_64",
