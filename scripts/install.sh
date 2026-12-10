@@ -251,7 +251,7 @@ platform_hint() {
       printf '%s\n' "macOS builds are not published yet. A Darwin script can live beside this one later."
       ;;
     windows)
-      printf '%s\n' "Windows uses one installer, PhronSetup.exe. On the Nexus node page choose Windows and run that PowerShell command. It installs Phron and Lemonade and enrolls this PC."
+      printf '%s\n' "Windows uses one installer, PhronSetup.exe. In Phronexus open Nodes > New node, choose Windows and run that PowerShell command. It installs Phron and Lemonade and enrolls this PC."
       printf '%s\n' "https://github.com/phronexusai/phron-node-registry/releases/latest/download/PhronSetup.exe"
       ;;
     linux)
@@ -464,7 +464,7 @@ check_engine_deps() {
   ENGINE_OK=0
   printf '\n'
   printf 'warning: Phron is installed, but its engine (Lemonade) cannot start on this machine yet.\n'
-  printf '         Until it can, the node shows "engine unavailable" in Nexus and cannot serve models.\n'
+  printf '         Until it can, the node shows "engine unavailable" in Phronexus and cannot serve models.\n'
   if [[ -n "$glibc_need" ]]; then
     have_glibc="$(ldd --version 2>&1 | head -n1 | grep -oE '[0-9]+\.[0-9]+$' || true)"
     printf '\n  The engine needs glibc %s or newer; this system has glibc %s.\n' "$glibc_need" "${have_glibc:-unknown}"
@@ -556,11 +556,12 @@ case ":${PATH}:" in
 esac
 
 cat <<EOF
-Next, enroll this machine. Copy the command from the Nexus node page; it looks like:
+Next, connect this machine to your Phronexus server. In Phronexus open
+Nodes > New node, choose Linux and run the command it shows here. It looks like:
 
-  phron enroll --url "<nexus-url>" --token "<enrolment code>"
+  curl -fsSL '<phronexus-url>/install/node.sh' | sudo sh -s -- --code 'ABCD-EFGH' --url '<phronexus-url>'
 
-Or try it in the foreground first:
+Or try Phron in the foreground first:
 
   phron run --config "${WORK_DIR}/config.toml"
 
@@ -568,7 +569,7 @@ EOF
 if [[ ! -d /run/systemd/system ]]; then
   cat <<EOF
 Note: systemd is not running here (a container, or WSL without systemd), so Phron
-cannot run as a background service. \`phron enroll\` registers the node; then keep
+cannot run as a background service. The node.sh command registers the node; then keep
 \`phron run --config "${WORK_DIR}/config.toml"\` running in the foreground
 (tmux, your container's entrypoint, or another process supervisor).
 
