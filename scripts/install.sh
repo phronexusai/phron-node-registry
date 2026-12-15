@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Install Phron on this machine: detect the platform, download the matching
-# registry archive, verify it, put `phron` on PATH, and seed the folders it needs.
+# Install and connect Phron through the Nexus interactive installer.
+# --download-only fetches registry binaries without enrollment or service setup.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/phronexusai/phron-node-registry/main/scripts/install.sh | bash
 #   bash install.sh
-#   bash install.sh --version 0.1.0
+#   bash install.sh --download-only --version 0.1.0
 #
-# Optional env:
+# Download-only env:
 #   PHRON_INDEX_URL   package index (default: GitHub raw versions.json)
 #   PHRON_VERSION     pin a version (same as --version)
 #   PHRON_BIN_DIR     where to place the binary (default: ~/.local/bin)
@@ -16,7 +16,7 @@
 # Needs: bash, curl or wget, tar, sha256sum (or shasum), awk. jq is used when
 # present; python3 is not needed.
 #
-# Do not use sudo. This is a user install.
+# Run without sudo. The Nexus installer requests privileges only for system mode.
 
 set -euo pipefail
 
@@ -30,6 +30,14 @@ WORK_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/phron"
 DATA_DIR="${PHRON_DATA_DIR:-$WORK_DIR}"
 
 PINNED_VERSION="${PHRON_VERSION:-}"
+DOWNLOAD_ONLY=0
+DOWNLOAD_OPTIONS=0
+CONNECT_OPTIONS=0
+NEXUS_URL=""
+CODE=""
+INSTALL_MODE=""
+MODELS_DIR=""
+CA_SHA256=""
 
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -39,12 +47,19 @@ usage() {
 Install Phron for this machine.
 
 Usage:
-  $(basename "$0") [--version <ver>] [--bin-dir <dir>]
+  $(basename "$0") [--url https://nexus.example --code XXXX-XXXX] [--mode user|system]
+  $(basename "$0") --download-only [--version <ver>] [--bin-dir <dir>]
   curl -fsSL <install.sh url> | bash
 
 Options:
-  --version <ver>   Install this version instead of the latest for the platform
-  --bin-dir <dir>   Install the binary here (default: ~/.local/bin)
+  --url <url>      Nexus HTTPS address (prompted when omitted)
+  --code <code>    Registration code from Nodes > New node
+  --mode <mode>    user or system; otherwise choose interactively
+  --models-dir <dir>  External model storage path
+  --ca-sha256 <hex>   Verify a self-signed Nexus CA by fingerprint
+  --download-only    Download binaries without enrollment or service setup
+  --version <ver>   Download-only: select a version instead of the latest
+  --bin-dir <dir>   Download-only: binary destination (default: ~/.local/bin)
   -h, --help        Show this help
 
 Phron currently ships Linux x86_64 builds for glibc distributions. Other
@@ -58,13 +73,31 @@ while [[ $# -gt 0 ]]; do
       usage
       exit 0
       ;;
+    --download-only)
+      DOWNLOAD_ONLY=1
+      shift
+      ;;
+    --url|--code|--mode|--models-dir|--ca-sha256)
+      [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 needs a value"
+      CONNECT_OPTIONS=1
+      case "$1" in
+        --url) NEXUS_URL="$2" ;;
+        --code) CODE="$2" ;;
+        --mode) INSTALL_MODE="$2" ;;
+        --models-dir) MODELS_DIR="$2" ;;
+        --ca-sha256) CA_SHA256="$2" ;;
+      esac
+      shift 2
+      ;;
     --version)
-      [[ $# -ge 2 ]] || die "--version needs a value"
+      [[ $# -ge 2 && -n $2 && $2 != --* ]] || die '--version needs a value'
+      DOWNLOAD_OPTIONS=1
       PINNED_VERSION="$2"
       shift 2
       ;;
     --bin-dir)
-      [[ $# -ge 2 ]] || die "--bin-dir needs a value"
+      [[ $# -ge 2 && -n $2 && $2 != --* ]] || die '--bin-dir needs a value'
+      DOWNLOAD_OPTIONS=1
       BIN_DIR="$2"
       shift 2
       ;;
@@ -101,6 +134,75 @@ sha256_file() {
     die "need sha256sum or shasum to verify the download"
   fi
 }
+
+launch_nexus_installer() {
+  local tty_available=0 installer_dir ca_file='' actual
+  local -a trust=() args=()
+  [[ $EUID -ne 0 ]] || die 'run without sudo; select system service in the installer if needed'
+  [[ $DOWNLOAD_OPTIONS -eq 0 && -z $PINNED_VERSION && -z ${PHRON_BIN_DIR:-} && -z ${PHRON_DATA_DIR:-} &&
+     -z ${PHRON_INDEX_URL:-} && $BIN_DIR == "$HOME/.local/bin" ]] ||
+    die 'version, binary, data and index overrides require --download-only'
+  if (exec </dev/tty) 2>/dev/null; then
+    exec 3<>/dev/tty
+    tty_available=1
+  fi
+  if [[ -z $NEXUS_URL || -z $CODE ]]; then
+    (( tty_available )) || die 'provide --url and --code, or use --download-only for binaries only'
+    printf '\n  Connect Phron\n\n' >&3
+    if [[ -z $NEXUS_URL ]]; then
+      printf '  Nexus address: ' >&3
+      read -r -u3 NEXUS_URL
+    fi
+    if [[ -z $CODE ]]; then
+      printf '  Registration code (Nodes > New node): ' >&3
+      read -rs -u3 CODE
+      printf '\n' >&3
+    fi
+  fi
+  NEXUS_URL="${NEXUS_URL%/}"
+  [[ $NEXUS_URL == https://* ]] || die 'Nexus address must use HTTPS'
+  # Credentials, queries and fragments do not belong in an installer base URL.
+  # Disable curl URL globbing as well, so the address always means one server.
+  [[ $NEXUS_URL =~ ^https://[^/?#@[:space:]\\]+(/[^?#@[:space:]\\]*)?$ ]] ||
+    die 'provide a Nexus HTTPS address without credentials, query or fragment'
+  [[ -n $CODE ]] || die 'a registration code is required'
+  [[ -z $INSTALL_MODE || $INSTALL_MODE == user || $INSTALL_MODE == system ]] || die '--mode must be user or system'
+  need_cmd curl
+  installer_dir="$(mktemp -d "${TMPDIR:-/tmp}/phron-connect.XXXXXX")"
+  CONNECT_TMP="$installer_dir"
+  trap 'rm -rf -- "$CONNECT_TMP"' EXIT
+  if [[ -n $CA_SHA256 ]]; then
+    [[ $CA_SHA256 =~ ^[[:xdigit:]]{64}$ ]] || die '--ca-sha256 must be a 64-character SHA-256 fingerprint'
+    ca_file="$installer_dir/ca.pem"
+    curl --globoff --proto '=https' --proto-redir '=https' -fsSLk \
+      "$NEXUS_URL/install/ca.pem" -o "$ca_file" || die 'could not fetch the Nexus CA'
+    actual="$(sha256_file "$ca_file")"
+    [[ ${actual,,} == "${CA_SHA256,,}" ]] || die 'Nexus CA fingerprint mismatch'
+    trust=(--cacert "$ca_file")
+    CA_SHA256="${CA_SHA256,,}"
+    args+=(--ca-sha256 "$CA_SHA256")
+  fi
+  curl --globoff --proto '=https' --proto-redir '=https' -fsSL "${trust[@]}" \
+    "$NEXUS_URL/install/node.sh" -o "$installer_dir/node.sh" || die 'could not fetch the Nexus installer'
+  grep -q '^choose_install_mode()' "$installer_dir/node.sh" ||
+    die 'this Nexus server has an older installer; update Nexus before continuing'
+  bash -n "$installer_dir/node.sh" || die 'the Nexus installer is not a valid Bash script'
+  args+=(--url "$NEXUS_URL" --code "$CODE")
+  [[ -z $INSTALL_MODE ]] || args+=(--mode "$INSTALL_MODE")
+  [[ -z $MODELS_DIR ]] || args+=(--models-dir "$MODELS_DIR")
+  if [[ -n $ca_file ]]; then
+    PHRON_CA_FILE="$ca_file" bash "$installer_dir/node.sh" "${args[@]}"
+  else
+    bash "$installer_dir/node.sh" "${args[@]}"
+  fi
+}
+
+if (( ! DOWNLOAD_ONLY )); then
+  launch_nexus_installer
+  exit 0
+fi
+[[ $CONNECT_OPTIONS -eq 0 ]] ||
+  die '--download-only cannot be combined with enrollment or service options'
 
 detect_os() {
   local u
@@ -559,7 +661,7 @@ cat <<EOF
 Next, connect this machine to your Phronexus server. In Phronexus open
 Nodes > New node, choose Linux and run the command it shows here. It looks like:
 
-  curl -fsSL '<phronexus-url>/install/node.sh' | sudo sh -s -- --code 'ABCD-EFGH' --url '<phronexus-url>'
+  curl --proto '=https' --proto-redir '=https' -fsSL '<phronexus-url>/install/node.sh' | bash -s -- --code 'ABCD-EFGH' --url '<phronexus-url>'
 
 Or try Phron in the foreground first:
 
